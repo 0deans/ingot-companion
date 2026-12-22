@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (e.g. 1.2.0)"
+        required: true
+        type: string
+      draft:
+        description: "Create draft release"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & publish companion release
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Java 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: "temurin"
+          java-version: "25"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Run tests and build companion JARs
+        env:
+          COMPANION_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+        run: ./gradlew check distJars
+
+      - name: Verify artifacts
+        env:
+          COMPANION_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+        run: |
+          version="${COMPANION_VERSION#v}"
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          unzip -p ingot-companion-paper.jar plugin.yml | grep -Fqx 'name: Ingot'
+          unzip -p ingot-companion-paper.jar plugin.yml | grep -Fqx "version: \"${version}\""
+          unzip -p ingot-companion-fabric.jar fabric.mod.json | jq -e --arg v "$version" '.name == "Ingot" and .version == $v and .environment == "server"' >/dev/null
+          unzip -p ingot-companion-fabric.jar ingot.mixins.json | jq -e '.compatibilityLevel == "JAVA_25" and (.server | index("LevelChunkMixin") != null)' >/dev/null
+          for jar in ingot-companion-paper.jar ingot-companion-fabric.jar; do
+            unzip -Z1 "$jar" | grep -Fqx 'META-INF/LICENSE'
+            if unzip -Z1 "$jar" | grep -Eq '^(org/bukkit|io/papermc|net/minecraft|org/spongepowered)/'; then
+              echo "Unexpected upstream classes bundled in $jar"
+              exit 1
+            fi
+          done
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RAW_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+        run: |
+          version="${RAW_VERSION#v}"
+          tag="v${version}"
+          args=(
+            dist/ingot-companion-paper.jar
+            dist/ingot-companion-fabric.jar
+            dist/SHA256SUMS.txt
+          )
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${args[@]}" --clobber
+          else
+            flags=(
+              --target "$GITHUB_SHA"
+              --title "Ingot Companion v${version}"
+              --notes "Live map companion plugin for Paper/Purpur/Folia 1.20.1+ and Fabric/Quilt on Minecraft 26.1+."
+            )
+            if [ "$DRAFT" = "true" ]; then
+              flags+=(--draft)
+            fi
+            gh release create "$tag" "${args[@]}" "${flags[@]}"
+          fi
